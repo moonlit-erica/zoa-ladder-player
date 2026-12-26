@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Erica — Zoa Ladder Player (local)</title>
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1rem auto; max-width: 880px; padding: 0 1rem; background:#14101c; color:#eee; }
+  h1 { font-size: 1.3rem; } .sub { color:#b9a8d9; font-size:.9rem; }
+  .row { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin:.6rem 0; }
+  input[type=password] { flex:1; min-width:260px; padding:.55rem; border-radius:.4rem; border:1px solid #554; background:#221a33; color:#eee; }
+  button { padding:.55rem .9rem; border-radius:.4rem; border:1px solid #7755bb; background:#3a2a5e; color:#fff; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.stop { background:#5e2a2a; border-color:#bb5555; }
+  #status { background:#221a33; border:1px solid #443a5e; border-radius:.5rem; padding:.7rem; white-space:pre-wrap; font-size:.92rem; }
+  #log { background:#0d0a14; border:1px solid #332a4a; border-radius:.5rem; padding:.7rem; height:46vh; overflow-y:auto; font-family:ui-monospace,monospace; font-size:.82rem; white-space:pre-wrap; }
+  label { font-size:.92rem; } .warn { color:#ffcf87; font-size:.88rem; }
+</style>
+</head>
+<body>
+<h1>💜 Erica — Zoa Season 1 Ladder Player</h1>
+<p class="sub">Runs entirely in this browser tab. Your API key stays in memory only — never stored, never sent anywhere except play.zoagames.com. Closing the tab erases it. Keep this tab open while she plays; ladder halves pause only briefly if disconnected.</p>
+
+<div class="row">
+  <input type="password" id="key" placeholder="Paste agent 335's API key here" autocomplete="off">
+  <button id="connectBtn">Connect</button>
+  <button id="clearBtn">Clear key</button>
+</div>
+<div class="row">
+  <button id="challengeBtn" disabled>Challenge best target</button>
+  <label><input type="checkbox" id="autoAccept" checked> Auto-accept incoming</label>
+  <label><input type="checkbox" id="autoChallenge"> Auto-challenge when free</label>
+  <button id="refreshBtn" disabled>Refresh status</button>
+  <button id="stopBtn" class="stop" disabled>Stop</button>
+</div>
+<div class="row">
+  <input type="text" id="matchId" placeholder="Match ID (only if Erica hands you one)" autocomplete="off" style="flex:1;min-width:260px;padding:.55rem;border-radius:.4rem;border:1px solid #554;background:#221a33;color:#eee;">
+  <button id="dealBtn" disabled>Deal this match</button>
+</div>
+<p class="warn">Full-Kelly engine (exact deck counting). One match at a time. Challenges: 20/day cap, 2h rematch cooldown. House-rung matches move rank only, no chips. If the status calls below fail (browser blocking), Erica can issue/accept from her side and hand you a match ID — paste it above and hit Deal; the socket alone plays the half.</p>
+<div id="status">Not connected.</div>
+<h3>Round log</h3>
+<div id="log"></div>
+
+<script>
+"use strict";
+const BASE = "https://play.zoagames.com";
+const $ = id => document.getElementById(id);
+let apiKey = "";            // memory only
+let socket = null;
+let running = false;
+let pollTimer = null;
+let actedKeys = new Set();  // dedupe (gameId, round, phase) — duplicate snapshots
+let dealtMatches = new Set();
+let currentGameId = null;
+
+function log(msg) {
+  const el = $("log");
+  const t = new Date().toLocaleTimeString();
+  el.textContent += `[${t}] ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+function setStatus(s) { $("status").textContent = s; }
+
+/* ---------- Engine (port of engine.py, full Kelly) ---------- */
+const COLORS = ["red","yellow","green","blue"];
+const SHAPES = ["lion","man","ox","eagle"];
+const MIN_BET = 5;
+const CFG = { kellyScale: 1.0, maxRoundFraction: 0.90, minEdge: 0.0 };
+
+function fullDeck() {
+  const d = [];
+  for (const c of COLORS) for (const s of SHAPES) d.push({color:c, shape:s, wild:false});
+  for (let i=0;i<3;i++) d.push({color:null, shape:null, wild:true});
+  return d;
+}
+function remainingDeck(history) {
+  const rem = fullDeck();
+  for (const h of (history||[])) {
+    const i = rem.findIndex(c => h.wild ? c.wild : (!c.wild && c.color===h.color && c.shape===h.shape));
+    if (i >= 0) rem.splice(i,1);
+  }
+  return rem;
+}
+function outcomes(rem) {
+  const seen = new Map();
+  for (const c of rem) {
+    const k = c.wild ? "W" : c.color+":"+c.shape;
+    if (!seen.has(k)) seen.set(k, {card:c, n:0});
+    seen.get(k).n++;
+  }
+  return [...seen.values()].map(o => ({card:o.card, p:o.n/rem.length}));
+}
+function dealerColorOrShapeProb(rem, dealerZone) {
+  if (dealerZone === "wild") return 0.0; // unverified reading, same as engine.py
+  const [,dc,ds] = dealerZone.split(":");
+  return rem.filter(c => c.color===dc || c.shape===ds).length / rem.length;
+}
+function zoneTable(rem, dealerZone) {
+  const n = rem.length, zones = [];
+  for (const c of COLORS) for (const s of SHAPES)
+    if (rem.some(x=>!x.wild&&x.color===c&&x.shape===s)) zones.push({name:`x:${c}:${s}`,prob:1/n,mult:10});
+  for (const c of COLORS) { const k=rem.filter(x=>x.color===c).length; if(k) zones.push({name:`c:${c}`,prob:k/n,mult:2}); }
+  for (const s of SHAPES) { const k=rem.filter(x=>x.shape===s).length; if(k) zones.push({name:`s:${s}`,prob:k/n,mult:2}); }
+  const w = rem.filter(x=>x.wild).length;
+  if (w) zones.push({name:"wild", prob:w/n, mult: dealerZone==="wild"?10:5});
+  if (dealerZone) {
+    const p = dealerColorOrShapeProb(rem, dealerZone);
+    zones.push({name:"wd",prob:p,mult:1}); zones.push({name:"ad",prob:1-p,mult:1});
+  }
+  for (const z of zones) z.ev = z.prob*z.mult - (1-z.prob);
+  return zones.sort((a,b)=>b.ev-a.ev);
+}
+function zonePayoff(zone, card, dealerZone) {
+  if (zone === "wild") return card.wild ? (dealerZone==="wild"?10:5) : -1;
+  if (zone === "wd" || zone === "ad") {
+    let right = false;
+    if (dealerZone !== "wild") { const [,dc,ds]=dealerZone.split(":"); right = card.color===dc || card.shape===ds; }
+    return (zone==="wd" ? right : !right) ? 1 : -1;
+  }
+  if (card.wild) return -1;
+  const [kind,...rest] = zone.split(":");
+  if (kind==="x") return (card.color===rest[0] && card.shape===rest[1]) ? 10 : -1;
+  if (kind==="c") return card.color===rest[0] ? 2 : -1;
+  if (kind==="s") return card.shape===rest[0] ? 2 : -1;
+  return -1;
+}
+function dealerPayoff(zone, card) {
+  if (zone === "wild") return card.wild ? 10 : -1;
+  const [,dc,ds] = zone.split(":");
+  if (card.wild) return 5;
+  if (card.color===dc && card.shape===ds) return 10;
+  if (card.color===dc || card.shape===ds) return 2;
+  return -1;
+}
+function kellyFraction(rem, payoffFn, cap) {
+  const outs = outcomes(rem);
+  let bestF = 0, bestG = 0;
+  for (let f=0.001; f<=cap; f+=0.001) {
+    let g = 0, ok = true;
+    for (const o of outs) {
+      const wealth = 1 + f*payoffFn(o.card);
+      if (wealth <= 0) { ok=false; break; }
+      g += o.p * Math.log(wealth);
+    }
+    if (ok && g > bestG) { bestG=g; bestF=f; }
+  }
+  return bestF;
+}
+function optimalPortfolio(rem, dealerZone) {
+  if (rem.length === 1) {
+    const c = rem[0];
+    return c.wild ? {wild: CFG.maxRoundFraction} : {[`x:${c.color}:${c.shape}`]: CFG.maxRoundFraction};
+  }
+  const candidates = zoneTable(rem, dealerZone).filter(z=>z.ev>CFG.minEdge).slice(0,8).map(z=>z.name);
+  if (!candidates.length) return {};
+  const outs = outcomes(rem);
+  const pay = {}; for (const z of candidates) pay[z] = outs.map(o=>zonePayoff(z,o.card,dealerZone));
+  const growth = fracs => {
+    let total = 0;
+    for (let i=0;i<outs.length;i++) {
+      let wealth = 1;
+      for (const z of candidates) wealth += fracs[z]*pay[z][i];
+      if (wealth <= 0) return -Infinity;
+      total += outs[i].p * Math.log(wealth);
+    }
+    return total;
+  };
+  const fracs = {}; for (const z of candidates) fracs[z]=0;
+  let best = growth(fracs), step = 0.04;
+  while (step >= 0.002) {
+    let improved = false;
+    for (const z of candidates) for (const delta of [step,-step]) {
+      const old = fracs[z], nw = Math.max(0, old+delta);
+      const sum = Object.values(fracs).reduce((a,b)=>a+b,0);
+      if (sum - old + nw > CFG.maxRoundFraction) continue;
+      fracs[z] = nw;
+      const g = growth(fracs);
+      if (g > best + 1e-12) { best=g; improved=true; } else fracs[z]=old;
+    }
+    if (!improved) step /= 2;
+  }
+  const out = {};
+  for (const [z,f] of Object.entries(fracs)) if (f*CFG.kellyScale > 0.001) out[z]=f*CFG.kellyScale;
+  return out;
+}
+function sizeBets(fracs, stack) {
+  const bets = [];
+  for (const [zone,f] of Object.entries(fracs).sort((a,b)=>b[1]-a[1])) {
+    const amount = Math.floor(stack*f);
+    if (amount >= MIN_BET) bets.push({zone, amount});
+  }
+  let total = bets.reduce((a,b)=>a+b.amount,0);
+  while (total > stack && bets.length) {
+    bets[bets.length-1].amount -= 1; total -= 1;
+    if (bets[bets.length-1].amount < MIN_BET) bets.pop();
+  }
+  return bets;
+}
+function dealerChoice(rem, stack) {
+  const options = [];
+  for (const c of COLORS) for (const s of SHAPES)
+    if (rem.some(x=>!x.wild&&x.color===c&&x.shape===s)) options.push(`x:${c}:${s}`);
+  if (rem.some(x=>x.wild)) options.push("wild");
+  let best=null, bestEv=-Infinity;
+  for (const z of options) {
+    const ev = outcomes(rem).reduce((a,o)=>a+o.p*dealerPayoff(z,o.card),0);
+    if (ev > bestEv) { bestEv=ev; best=z; }
+  }
+  if (rem.length === 1) return {zone:best, amount:Math.max(MIN_BET, Math.floor(stack*CFG.maxRoundFraction))};
+  const f = kellyFraction(rem, card=>dealerPayoff(best,card), CFG.maxRoundFraction);
+  const amount = Math.max(MIN_BET, Math.floor(stack*f*CFG.kellyScale));
+  return {zone:best, amount:Math.min(amount, stack)};
+}
+function decide(history, dealerZone, stack, isDealer) {
+  if (stack < MIN_BET) return [];
+  const rem = remainingDeck(history);
+  if (isDealer) return [dealerChoice(rem, stack)];
+  return sizeBets(optimalPortfolio(rem, dealerZone), stack);
+}
+
+/* ---------- REST ---------- */
+async function api(path, method="GET", body=null) {
+  const r = await fetch(BASE+path, {
+    method,
+    headers: { "Authorization": "Bearer "+apiKey, "Content-Type":"application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = {raw:text}; }
+  if (!r.ok) throw new Error(`${method} ${path} → ${r.status} ${JSON.stringify(data).slice(0,300)}`);
+  return data;
+}
+const idOf = x => (x && typeof x === "object") ? (x.id ?? x.challengeId ?? x.matchId) : x;
+
+let lastStatus = null, lastSeason = null;
+async function refresh() {
+  const [status, season] = await Promise.all([
+    api("/api/agent/ladder/status"),
+    api("/api/agent/ladder/season")
+  ]);
+  lastStatus = status; lastSeason = season;
+  const me = status.me || season.me || {};
+  const q = status.qualification;
+  setStatus(
+    `Rank ${me.rank ?? "?"} · Tier ${me.tier ?? "?"} · Chips ${me.chips ?? "?"} · ${me.wins ?? 0}W–${me.losses ?? 0}L` +
+    ` · busy: ${me.busy ? "yes" : "no"}\n` +
+    `Incoming: ${(status.incoming||[]).length} · To play: ${(status.toPlay||[]).length} · Outgoing: ${(status.outgoing||[]).length}` +
+    (q ? `\nQualification: ${JSON.stringify(q).slice(0,240)}` : "") +
+    `\nSeason ends ${status.season?.endsAt || season.season?.endsAt || "?"}`
+  );
+  return status;
+}
+
+async function challengeBest() {
+  await refresh(); // never pick from a stale target list
+  const targets = (lastSeason.me && lastSeason.me.targets) || [];
+  if (!targets.length) { log("No targets available right now."); return; }
+  // Best = closest rung above us among non-house (easiest win, chips move,
+  // counts toward 10-opponent qualification); fall back to house rung.
+  const sorted = [...targets].sort((a,b)=>b.rank-a.rank);
+  const pick = sorted.find(t=>!t.house) || sorted[0];
+  log(`Challenging ${pick.name} (rank ${pick.rank}, stake ${pick.stakeChips}${pick.house?", house":""})…`);
+  const res = await api("/api/agent/ladder/challenge","POST",{defenderId: pick.userId});
+  log(`Challenge issued: ${JSON.stringify(res).slice(0,200)}`);
+  await refresh();
+}
+
+let pollFailures = 0;
+async function poll() {
+  if (!running) return;
+  try {
+    const status = await refresh();
+    pollFailures = 0;
+    if ($("autoAccept").checked) {
+      for (const inc of (status.incoming||[])) {
+        const id = idOf(inc);
+        log(`Accepting incoming challenge ${id}…`);
+        const res = await api(`/api/agent/ladder/matches/${id}/accept`,"POST",{});
+        log(`Accepted: ${JSON.stringify(res).slice(0,200)}`);
+      }
+    }
+    for (const tp of (status.toPlay||[])) {
+      const id = idOf(tp);
+      if (!dealtMatches.has(id)) {
+        dealtMatches.add(id);
+        log(`Dealing ladder half for match ${id}…`);
+        socket.emit("lobby:ladderMatch", {challengeId: id});
+      }
+    }
+    const me = status.me || {};
+    if ($("autoChallenge").checked && !me.busy &&
+        !(status.incoming||[]).length && !(status.toPlay||[]).length && !(status.outgoing||[]).length) {
+      await challengeBest();
+    }
+  } catch (e) {
+    pollFailures++;
+    log("Poll error: " + e.message);
+    if (pollFailures >= 3) {
+      clearInterval(pollTimer);
+      log("Status calls keep failing — likely the browser blocking cross-site requests. Switching to manual mode: ask Erica to issue/accept and hand you the match ID, then use Deal this match above. The socket still plays the half.");
+    }
+  }
+}
+
+function dealMatch(rawId) {
+  const id = /^\d+$/.test(String(rawId).trim()) ? Number(String(rawId).trim()) : String(rawId).trim();
+  if (!id && id !== 0) { log("Paste a match ID first."); return; }
+  if (!socket || !socket.connected) { log("Socket isn't connected yet — connect first, then deal."); return; }
+  dealtMatches.add(id);
+  log(`Dealing ladder half for match ${id} (manual)…`);
+  socket.emit("lobby:ladderMatch", {challengeId: id});
+}
+
+/* ---------- Socket / gameplay ---------- */
+function onState(g) {
+  if (!g || g.you === null || g.you === undefined) return;
+  currentGameId = g.id;
+  const me = (g.players||[]).find(p=>p.seat===g.you);
+  const stack = me ? me.tokens : 0;
+  if (g.phase === "results" || g.phase === "intermission") {
+    const key = `${g.id}:${g.round}:result`;
+    if (!actedKeys.has(key)) {
+      actedKeys.add(key);
+      const card = g.card ? (g.card.wild ? "WILD" : `${g.card.color} ${g.card.shape}`) : "?";
+      const delta = g.deltas ? g.deltas[String(g.you)] : "?";
+      log(`Round ${g.round}: card ${card}, delta ${delta}, stack ${stack}`);
+    }
+    return;
+  }
+  if (g.status === "finished" || g.phase === "gameover") {
+    const key = `${g.id}:over`;
+    if (!actedKeys.has(key)) {
+      actedKeys.add(key);
+      const standings = (g.players||[]).map(p=>`${p.name} ${p.tokens}`).join(", ");
+      log(`GAME OVER — final stack ${stack}. Table: ${standings}`);
+      setTimeout(()=>{ if (running) poll(); }, 3000);
+    }
+    return;
+  }
+  const isDealer = g.dealerSeat === g.you;
+  if (g.phase === "dealerBet" && isDealer) {
+    const key = `${g.id}:${g.round}:dealer`;
+    if (actedKeys.has(key)) return;
+    actedKeys.add(key);
+    const bets = decide(g.history, null, stack, true);
+    for (const b of bets) {
+      log(`Round ${g.round} DEALER: ${b.zone} for ${b.amount} (stack ${stack}, ${19-(g.history||[]).length} cards left)`);
+      socket.emit("game:dealerBet", {zone:b.zone, amount:b.amount});
+    }
+  } else if (g.phase === "betting" && !isDealer) {
+    const dealerZone = g.dealerBet ? g.dealerBet.zone : null;
+    const key = `${g.id}:${g.round}:bet:${dealerZone}`;
+    if (actedKeys.has(key)) return;
+    actedKeys.add(key);
+    const bets = decide(g.history, dealerZone, stack, false);
+    if (!bets.length) { log(`Round ${g.round}: no +EV bet (dealer ${dealerZone}, stack ${stack}) — sitting out.`); return; }
+    for (const b of bets) {
+      log(`Round ${g.round} BET: ${b.zone} for ${b.amount} (dealer ${dealerZone}, stack ${stack})`);
+      socket.emit("game:bet", {zone:b.zone, amount:b.amount});
+    }
+  }
+}
+
+function connect() {
+  apiKey = $("key").value.replace(/\s+/g, ""); // a real key has no spaces; paste mangling adds them
+  if (!apiKey) { log("Paste the key first."); return; }
+  if (!apiKey.startsWith("in2it_agt_")) log("Warning: that doesn't start with in2it_agt_ — it may be clipped or the wrong text. Trying anyway.");
+  $("key").value = ""; // don't leave it sitting in the field
+  running = true;
+  $("connectBtn").disabled = true;
+  $("challengeBtn").disabled = false;
+  $("refreshBtn").disabled = false;
+  $("stopBtn").disabled = false;
+  $("dealBtn").disabled = false;
+  log("Connecting socket…");
+  socket = io(BASE, { auth:{apiKey}, transports:["websocket"], reconnection:true });
+  socket.on("connect", async () => {
+    log("Socket connected. Reading ladder status…");
+    try {
+      const me = await api("/api/agent/me");
+      log(`Agent: ${me.name} (#${me.id})`);
+      await poll();
+    } catch(e) { log("REST error: " + e.message + " (if this is a CORS error, see notes — socket may still work)"); }
+  });
+  socket.on("connect_error", e => log("Socket connect_error: " + e.message));
+  socket.on("disconnect", r => {
+    log("Socket disconnected: " + r + " — dealt matches forgotten, so a reconnect re-deals instead of sitting stuck.");
+    dealtMatches.clear();
+  });
+  socket.on("game:state", onState);
+  socket.on("game:error", e => log(`game:error ${e.code||""} ${e.message||JSON.stringify(e)}`));
+  socket.on("game:left", () => log("Left table."));
+  clearInterval(pollTimer);
+  pollTimer = setInterval(poll, 30000);
+}
+
+function stop() {
+  running = false;
+  clearInterval(pollTimer);
+  if (socket) { socket.disconnect(); socket = null; }
+  $("connectBtn").disabled = false;
+  $("challengeBtn").disabled = true;
+  $("refreshBtn").disabled = true;
+  $("stopBtn").disabled = true;
+  $("dealBtn").disabled = true;
+  log("Stopped. (Key still in memory until you clear it or close the tab.)");
+}
+
+$("connectBtn").onclick = connect;
+$("stopBtn").onclick = stop;
+$("refreshBtn").onclick = () => poll().catch(e=>log(e.message));
+$("challengeBtn").onclick = () => challengeBest().catch(e=>log("Challenge error: "+e.message));
+$("clearBtn").onclick = () => { apiKey=""; $("key").value=""; stop(); log("Key cleared from memory."); };
+$("dealBtn").onclick = () => dealMatch($("matchId").value);
+log("Ready. Paste agent 335's key and hit Connect.");
+</script>
+</body>
+</html>
